@@ -170,6 +170,34 @@ class HookTests(unittest.TestCase):
         code, out, _ = run_hook(self.event("esphome/node.yaml"))
         self.assertEqual((code, out), (0, ""))
 
+    def copilot_patch_event(self, patch):
+        # Copilot CLI's apply_patch counts as Edit; tool_input is the patch text
+        return {"hook_event_name": "PostToolUse", "tool_name": "Edit", "cwd": str(self.root),
+                "tool_input": patch, "tool_result": {"result_type": "success", "text_result_for_llm": "ok"}}
+
+    def test_copilot_patch_checks_every_yaml_file_it_writes(self):
+        self.write("scripts.yaml", "a: [1, 2\n")
+        self.write("automations.yaml", "- id: a\n  triggers: []\n  actions: []\n")
+        self.write("notes.md", "a: [1, 2\n")
+        patch = ("*** Begin Patch\n*** Add File: scripts.yaml\n+a: [1, 2\n"
+                 f"*** Update File: {self.root / 'automations.yaml'}\n@@\n- old\n+ new\n"
+                 "*** Add File: notes.md\n+a: [1, 2\n*** Delete File: gone.yaml\n*** End Patch\n")
+        code, out, _ = run_hook(self.copilot_patch_event(patch))
+        payload = json.loads(out)
+        self.assertEqual((code, payload["decision"]), (0, "block"))
+        self.assertIn("scripts.yaml is broken", payload["reason"])
+        self.assertNotIn("automations.yaml", payload["reason"])
+        self.assertNotIn("notes.md", payload["reason"])
+
+    def test_copilot_patch_move_checks_the_new_name(self):
+        self.write("new.yaml", "a:\n\tsequence: []\n")
+        patch = "*** Begin Patch\n*** Update File: old.yaml\n*** Move to: new.yaml\n@@\n-x\n+y\n*** End Patch\n"
+        self.assertEqual(json.loads(run_hook(self.copilot_patch_event(patch))[1])["decision"], "block")
+
+    def test_copilot_patch_without_yaml_is_ignored(self):
+        patch = "*** Begin Patch\n*** Add File: main.py\n+print(1)\n*** End Patch\n"
+        self.assertEqual(run_hook(self.copilot_patch_event(patch))[:2], (0, ""))
+
 
 if __name__ == "__main__":
     unittest.main()
