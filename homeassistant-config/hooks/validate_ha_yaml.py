@@ -7,6 +7,10 @@ $CLAUDE_TOOL_INPUT variable). We read `tool_input.file_path`, then validate the
 WHOLE file on disk, which works the same for Write, Edit and MultiEdit (an Edit
 only carries a fragment, which is not valid YAML on its own).
 
+GitHub Copilot CLI runs this plugin's hooks too. Its apply_patch tool counts as
+Edit, and its `tool_input` is then the patch text itself, which can add or
+update several files: every YAML file it names is checked.
+
 - Only a broken file blocks (YAML syntax error, tabs, duplicate keys): that is
   certain whatever Home Assistant version runs. `decision: block` makes Claude
   fix it in the same turn.
@@ -27,10 +31,13 @@ syntax and tab checks.
 
 import json
 import os
+import re
 import sys
 from pathlib import Path
 
 MAX_MESSAGES = 12
+# Files an apply_patch patch writes; a deleted file has nothing left to check
+PATCH_FILE = re.compile(r"^\*\*\* (?:Add|Update) File: (.+?)\s*$|^\*\*\* Move to: (.+?)\s*$", re.M)
 
 
 def is_dashboard(path: Path, keys) -> bool:
@@ -56,6 +63,27 @@ def mask(text: str) -> str:
         return text
 
 
+def edited_yaml_files(event: dict) -> list:
+    """The YAML files the tool wrote that still exist, in order, without repeats."""
+    tool_input = event.get("tool_input")
+    if isinstance(tool_input, dict):
+        names = [tool_input.get("file_path") or tool_input.get("path") or ""]
+    elif isinstance(tool_input, str):
+        names = [added or moved for added, moved in PATCH_FILE.findall(tool_input)]
+    else:
+        names = []
+    paths = []
+    for name in names:
+        if not isinstance(name, str) or not name.strip().lower().endswith((".yaml", ".yml")):
+            continue
+        path = Path(name.strip())
+        if not path.is_absolute():
+            path = Path(event.get("cwd") or os.getcwd()) / path
+        if path.is_file() and path not in paths:
+            paths.append(path)
+    return paths
+
+
 def main() -> int:
     plugin_root = Path(os.environ.get("CLAUDE_PLUGIN_ROOT") or Path(__file__).resolve().parent.parent)
     sys.path.insert(0, str(plugin_root / "skills" / "homeassistant-config" / "scripts"))
@@ -67,33 +95,49 @@ def main() -> int:
 
     try:
         event = json.load(sys.stdin)
+        paths = edited_yaml_files(event)
     except Exception:
         return 0
-
-    tool_input = event.get("tool_input") or {}
-    file_path = tool_input.get("file_path") or tool_input.get("path") or ""
-    if not file_path or not file_path.lower().endswith((".yaml", ".yml")):
-        return 0
-
-    path = Path(file_path)
-    if not path.is_absolute():
-        path = Path(event.get("cwd") or os.getcwd()) / path
-    if not path.is_file():
+    if not paths:
         return 0
 
     missing = require_yaml()
     if missing:
-        emit_context(f"homeassistant-config: the YAML check for {path.name} was skipped. {missing}")
+        names = ", ".join(p.name for p in paths)
+        emit_context(f"homeassistant-config: the YAML check for {names} was skipped. {missing}")
         return 0
     try:
         from validate_yaml import HAYamlValidator  # noqa: E402
     except Exception:
         return 0
 
-    try:
-        result = HAYamlValidator(ha_rules=None).validate_file(str(path))
-    except Exception:
-        return 0
+    broken, advice = [], []
+    for path in paths:
+        try:
+            file_broken, file_advice = check_file(path, HAYamlValidator)
+        except Exception:
+            continue
+        if file_broken:
+            broken.append(file_broken)
+        if file_advice:
+            advice.append(file_advice)
+
+    if broken:
+        # PostToolUse cannot undo the write; `decision: block` feeds the reason
+        # back to Claude so it repairs the file in the same turn.
+        print(json.dumps({
+            "decision": "block",
+            "reason": mask("\n\n".join(broken)),
+            "hookSpecificOutput": {"hookEventName": "PostToolUse"},
+        }))
+    elif advice:
+        emit_context(mask("\n\n".join(advice)))
+    return 0
+
+
+def check_file(path: Path, validator_class) -> tuple:
+    """(why the file is broken, advice), either None. Broken blocks; advice doesn't."""
+    result = validator_class(ha_rules=None).validate_file(str(path))
 
     broken = []  # the file itself is broken: certain, so it blocks
     if result.get("error"):
@@ -119,17 +163,10 @@ def main() -> int:
         lines = [f"{path} is broken (Home Assistant cannot load it, or drops part of it):"]
         lines += [f"  - {e}" for e in broken[:MAX_MESSAGES]]
         lines.append("Fix the file before continuing.")
-        # PostToolUse cannot undo the write; `decision: block` feeds the reason
-        # back to Claude so it repairs the file in the same turn.
-        print(json.dumps({
-            "decision": "block",
-            "reason": mask("\n".join(lines)),
-            "hookSpecificOutput": {"hookEventName": "PostToolUse"},
-        }))
-        return 0
+        return "\n".join(lines), None
 
     if not (errors or warnings or upcoming):
-        return 0
+        return None, None
     version = result.get("ha_version")
     running = f"Home Assistant {version}" if version else "current Home Assistant (installed version unknown)"
     lines = [f"homeassistant-config checked {path.name} against {running}:"]
@@ -149,8 +186,7 @@ def main() -> int:
         lines.append(result["note"])
     lines.append("Fix what applies unless the user asked to keep it. If `ha core check` or "
                  "Settings > Repairs disagree with this check, they are right.")
-    emit_context(mask("\n".join(lines)))
-    return 0
+    return None, "\n".join(lines)
 
 
 def format_finding(f: dict) -> str:

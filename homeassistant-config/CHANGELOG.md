@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **The YAML check also runs in GitHub Copilot CLI.** Copilot CLI installs
+  this plugin and runs its hook, but its apply_patch tool hands the hook the
+  patch text instead of a `file_path`, so the hook failed and broken files
+  went unreported. It now reads every file the patch adds, updates or moves
+  to, and checks each YAML one; a broken file still blocks, which Copilot
+  reports back to the model like Claude does.
 - **Mushroom cards are named in `where`.** Template and title cards keep
   their label in `primary`, so the location now reads
   `card 1 (custom:mushroom-template-card, "Arrive home")` instead of the type
